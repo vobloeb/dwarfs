@@ -1460,7 +1460,7 @@ TEST(file_path_info, logical_path_is_independent_of_physical_root) {
   EXPECT_NE(mapped.relative_path(), legacy.relative_path());
 }
 
-class logical_path_probe_categorizer final
+class logical_path_probe_categorizer
     : public writer::random_access_categorizer {
  public:
   std::span<std::string_view const> categories() const override {
@@ -1490,6 +1490,29 @@ class logical_path_probe_categorizer final
   std::atomic<unsigned> mutable matched{0};
   std::atomic<unsigned> mutable mismatched{0};
 };
+
+TEST(file_scanner, propagates_background_scan_error) {
+  struct failing_categorizer final : logical_path_probe_categorizer {
+    writer::inode_fragments
+    categorize(writer::file_path_info const&, file_view const&,
+               writer::category_mapper const&) const override {
+      throw std::runtime_error("scan failed");
+    }
+  };
+
+  test::test_logger lgr;
+  auto input = std::make_shared<test::os_access_mock>();
+  input->add_dir("/");
+  input->add_file("/file", "data");
+  writer::scanner_options options;
+  options.inode.categorizer_mgr =
+      std::make_shared<writer::categorizer_manager>(lgr, "/");
+  options.inode.categorizer_mgr->add(std::make_shared<failing_categorizer>());
+
+  EXPECT_THAT(
+      [&] { build_dwarfs(lgr, input, "null", {}, options); },
+      testing::ThrowsMessage<std::runtime_error>(testing::Eq("scan failed")));
+}
 
 TEST(file_scanner, categorizer_scans_before_inode_finalization) {
   test::test_logger lgr;

@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -767,6 +768,7 @@ class filesystem_writer_ final : public filesystem_writer_detail {
   std::condition_variable space_available_;
   bool stop_requested_{false};
   std::thread writer_thread_;
+  std::exception_ptr write_error_;
   uint32_t section_number_{0};
   uint32_t block_number_{0};
   std::vector<uint64le_t> section_index_;
@@ -802,9 +804,14 @@ filesystem_writer_<LoggerPolicy>::~filesystem_writer_() noexcept {
   try {
     flush();
   } catch (...) {
-    DWARFS_PANIC(
-        fmt::format("exception thrown in filesystem_writer destructor: {}",
-                    exception_str(std::current_exception())));
+    if (std::uncaught_exceptions() > 0) {
+      LOG_ERROR << "error finishing filesystem writer during unwinding: "
+                << exception_str(std::current_exception());
+    } else {
+      DWARFS_PANIC(
+          fmt::format("exception thrown in filesystem_writer destructor: {}",
+                      exception_str(std::current_exception())));
+    }
   }
 }
 
@@ -830,16 +837,24 @@ void filesystem_writer_<LoggerPolicy>::writer_thread() {
 
     auto& fsb = holder->value();
 
-    // TODO: this may throw
-    fsb.wait_until_compressed();
+    // Even after a failure, release queue space for producers and wait
+    // for each compression job before destroying its block.
+    try {
+      fsb.wait_until_compressed();
+      if (!write_error_) {
+        LOG_DEBUG << get_friendly_section_name(fsb.type()) << " ["
+                  << fsb.section_num() << "] compressed from "
+                  << size_with_unit(fsb.uncompressed_size()) << " to "
+                  << size_with_unit(fsb.size()) << " [" << fsb.description()
+                  << "] in " << time_with_unit(fsb.compression_time());
 
-    LOG_DEBUG << get_friendly_section_name(fsb.type()) << " ["
-              << fsb.section_num() << "] compressed from "
-              << size_with_unit(fsb.uncompressed_size()) << " to "
-              << size_with_unit(fsb.size()) << " [" << fsb.description()
-              << "] in " << time_with_unit(fsb.compression_time());
-
-    write(fsb);
+        write(fsb);
+      }
+    } catch (...) {
+      if (!write_error_) {
+        write_error_ = std::current_exception();
+      }
+    }
 
     {
       std::optional<block_holder_type> tmp;
@@ -1373,6 +1388,10 @@ void filesystem_writer_<LoggerPolicy>::flush() {
   work_available_.notify_one();
 
   writer_thread_.join();
+
+  if (write_error_) {
+    std::rethrow_exception(write_error_);
+  }
 
   pad_to_alignment();
 

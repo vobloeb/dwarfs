@@ -28,8 +28,10 @@
 
 #include <dwarfs/block_compressor.h>
 #include <dwarfs/config.h>
+#include <dwarfs/malloc_byte_buffer.h>
 #include <dwarfs/thread_pool.h>
 #include <dwarfs/writer/filesystem_writer.h>
+#include <dwarfs/writer/internal/filesystem_writer_detail.h>
 #include <dwarfs/writer/writer_progress.h>
 
 #include "test_helpers.h"
@@ -38,6 +40,47 @@
 using namespace dwarfs;
 
 namespace fs = std::filesystem;
+
+TEST(filesystem_writer, flush_reports_first_block_error) {
+  test::test_logger lgr;
+  auto os = test::os_access_mock::create_test_instance();
+  writer::writer_progress prog;
+  thread_pool pool(lgr, *os, "worker", 1);
+  std::ostringstream out;
+  writer::filesystem_writer fsw(out, lgr, pool, prog);
+  fsw.add_default_compressor(block_compressor("null"));
+  auto& writer = fsw.get_internal();
+
+  for (auto message : {"first", "second"}) {
+    writer.rewrite_block(
+        [message]()
+            -> std::pair<shared_byte_buffer, std::optional<std::string>> {
+          throw std::runtime_error(message);
+        },
+        1, std::nullopt);
+  }
+  writer.write_history(malloc_byte_buffer::create(1).share());
+
+  EXPECT_THAT([&] { writer.flush(); },
+              testing::ThrowsMessage<std::runtime_error>(testing::Eq("first")));
+  EXPECT_TRUE(out.str().empty());
+}
+
+TEST(filesystem_writer, flush_reports_stream_error) {
+  test::test_logger lgr;
+  auto os = test::os_access_mock::create_test_instance();
+  writer::writer_progress prog;
+  thread_pool pool(lgr, *os, "worker", 1);
+  struct failing_buffer : std::streambuf {
+  } buf;
+  std::ostream out(&buf);
+  out.exceptions(std::ios::badbit);
+  writer::filesystem_writer fsw(out, lgr, pool, prog);
+  fsw.add_default_compressor(block_compressor("null"));
+  auto& writer = fsw.get_internal();
+  writer.write_history(malloc_byte_buffer::create(1).share());
+  EXPECT_THROW(writer.flush(), std::ios_base::failure);
+}
 
 TEST(filesystem_writer, compression_metadata_requirements) {
   using writer::filesystem_writer;

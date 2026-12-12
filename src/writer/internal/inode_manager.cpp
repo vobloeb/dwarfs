@@ -30,6 +30,7 @@
 #include <deque>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <ostream>
 #include <ranges>
@@ -154,6 +155,12 @@ class inode_manager_ final : public inode_manager::impl {
 
   bool has_invalid_inodes() const override;
 
+  void rethrow_scan_error() const override {
+    if (scan_error_) {
+      std::rethrow_exception(scan_error_);
+    }
+  }
+
   void try_scan_invalid(worker_group& wg, os_access const& os) override;
 
   void dump(std::ostream& os) const override;
@@ -184,6 +191,19 @@ class inode_manager_ final : public inode_manager::impl {
            });
   }
 
+  void
+  scan_inode(inode_handle ino, file_view const& mm, const_file_handle p) const {
+    try {
+      ino.scan(mm, p, opts_, prog_);
+      update_prog(ino, p);
+    } catch (...) {
+      // Unlike an open failure, a failed scan may already have populated
+      // fragments. Don't retry it; report the error once all jobs finish.
+      std::call_once(scan_failed_,
+                     [this] { scan_error_ = std::current_exception(); });
+    }
+  }
+
   void update_prog(const_inode_handle ino, const_file_handle p) const {
     if (p.size() > 0 && !p.is_invalid()) {
       prog_.fragments_found += ino.fragments_view().size();
@@ -210,6 +230,8 @@ class inode_manager_ final : public inode_manager::impl {
   bool const inodes_need_scanning_;
   bool const list_mode_;
   std::atomic<size_t> mutable num_invalid_inodes_{0};
+  mutable std::once_flag scan_failed_;
+  mutable std::exception_ptr scan_error_;
 };
 
 template <typename LoggerPolicy>
@@ -250,8 +272,7 @@ void inode_manager_<LoggerPolicy>::scan(
         }
       }
 
-      ino.scan(mm, p, opts_, prog_);
-      update_prog(ino, p);
+      scan_inode(ino, mm, p);
     };
 
     if (wg) {
@@ -292,8 +313,7 @@ void inode_manager_<LoggerPolicy>::try_scan_invalid(worker_group& wg,
 
           // TODO: p = p is a workaround for older Clang versions
           wg.add_job([this, p = p, ino, mm = std::move(mm)] mutable {
-            ino.scan(mm, p, opts_, prog_);
-            update_prog(ino, p);
+            scan_inode(ino, mm, p);
           });
 
           continue;
